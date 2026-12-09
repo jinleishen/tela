@@ -20,6 +20,8 @@ irm https://raw.githubusercontent.com/sfumato-ai/tela/main/install.ps1 | iex
 
 Override version or prefix with `TELA_VERSION` (default `latest`) and `TELA_INSTALL_DIR` (default `~/.local` on Linux, `%LOCALAPPDATA%\tela` on Windows). For ARM64 / DGX Spark (`sm_121`) or custom source builds, see [`CONTRIBUTING.md`](../CONTRIBUTING.md).
 
+GPU memory preflight matches the CUDA PCI bus to the physical `nvidia-smi` index and scopes process queries (including `pmon`) to that GPU. Unavailable per-process memory (`N/A`, `-`, or `4294967295`) is not counted as allocated MiB; device-level free-memory checks remain active. Each monitoring command has a 5-second stdout deadline and a separate 5-second exit deadline. A timeout terminates and reaps that command; command failures emit `[tela:warn]` and discard partial output.
+
 ---
 
 ## Model Directory & Weights

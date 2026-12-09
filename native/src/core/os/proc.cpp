@@ -1,6 +1,7 @@
 #include "core/os.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -26,6 +28,7 @@
 #  include <csignal>
 #  include <dlfcn.h>
 #  include <fcntl.h>
+#  include <poll.h>
 #  include <spawn.h>
 #  include <sys/wait.h>
 #  include <unistd.h>
@@ -226,14 +229,43 @@ void Process::write_all(const void* data, std::size_t bytes) const {
 #endif
 }
 
-std::vector<std::uint8_t> Process::read_all() const {
+std::vector<std::uint8_t> Process::read_all(int timeout_ms) const {
+  if (timeout_ms < 0) throw std::invalid_argument(name_ + ": negative read timeout");
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  const auto remaining_ms = [&] {
+    if (timeout_ms == 0) return -1;
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now()).count();
+    if (left > 0) return static_cast<int>(left);
+#ifdef _WIN32
+    if (!TerminateProcess(static_cast<HANDLE>(process_), 1) &&
+        WaitForSingleObject(static_cast<HANDLE>(process_), 0) != WAIT_OBJECT_0)
+      throw std::runtime_error(name_ + ": timed out; TerminateProcess failed");
+#else
+    if (::kill(static_cast<pid_t>(pid_), SIGKILL) != 0 && errno != ESRCH)
+      throw std::runtime_error(name_ + ": timed out; kill failed");
+#endif
+    throw std::runtime_error(name_ + ": stdout read timed out after " + std::to_string(timeout_ms) + " ms");
+  };
   std::vector<std::uint8_t> out;
   std::uint8_t chunk[1 << 16];
 #ifdef _WIN32
   if (!out_) throw std::logic_error(name_ + ": stdout pipe is not open");
   for (;;) {
+    DWORD available = sizeof(chunk);
+    if (timeout_ms > 0) {
+      const int left_ms = remaining_ms();
+      if (!PeekNamedPipe(static_cast<HANDLE>(out_), nullptr, 0, nullptr, &available, nullptr)) {
+        if (GetLastError() == ERROR_BROKEN_PIPE) break;
+        throw std::runtime_error(name_ + ": PeekNamedPipe failed");
+      }
+      if (available == 0) {
+        WaitForSingleObject(static_cast<HANDLE>(process_), static_cast<DWORD>(std::min(left_ms, 10)));
+        continue;
+      }
+    }
     DWORD got = 0;
-    const BOOL ok = ReadFile(static_cast<HANDLE>(out_), chunk, sizeof(chunk), &got, nullptr);
+    const BOOL ok = ReadFile(static_cast<HANDLE>(out_), chunk, std::min<DWORD>(available, sizeof(chunk)), &got, nullptr);
     if (got > 0) out.insert(out.end(), chunk, chunk + got);
     if (!ok) {
       const DWORD err = GetLastError();
@@ -245,6 +277,12 @@ std::vector<std::uint8_t> Process::read_all() const {
 #else
   if (out_ < 0) throw std::logic_error(name_ + ": stdout pipe is not open");
   for (;;) {
+    if (timeout_ms > 0) {
+      pollfd fd{out_, POLLIN, 0};
+      const int rc = ::poll(&fd, 1, remaining_ms());
+      if (rc == 0 || (rc < 0 && errno == EINTR)) continue;
+      if (rc < 0) throw std::runtime_error(name_ + ": poll failed");
+    }
     const ssize_t n = ::read(out_, chunk, sizeof(chunk));
     if (n == 0) break;
     if (n < 0) {
@@ -257,27 +295,52 @@ std::vector<std::uint8_t> Process::read_all() const {
   return out;
 }
 
-int Process::finish() {
+int Process::finish(int timeout_ms) {
+  if (timeout_ms < 0) throw std::invalid_argument(name_ + ": negative finish timeout");
+  bool timed_out = false;
 #ifdef _WIN32
   if (in_) CloseHandle(static_cast<HANDLE>(in_)), in_ = nullptr;
   if (!process_) return -1;
-  WaitForSingleObject(static_cast<HANDLE>(process_), INFINITE);
+  const DWORD wait = WaitForSingleObject(static_cast<HANDLE>(process_), timeout_ms > 0 ? timeout_ms : INFINITE);
+  timed_out = wait == WAIT_TIMEOUT;
+  if (wait != WAIT_OBJECT_0) {
+    if (!TerminateProcess(static_cast<HANDLE>(process_), 1) &&
+        WaitForSingleObject(static_cast<HANDLE>(process_), 0) != WAIT_OBJECT_0)
+      throw std::runtime_error(name_ + ": TerminateProcess failed while waiting for exit");
+    WaitForSingleObject(static_cast<HANDLE>(process_), INFINITE);
+  }
   DWORD code = 1;
   GetExitCodeProcess(static_cast<HANDLE>(process_), &code);
   CloseHandle(static_cast<HANDLE>(process_));
   process_ = nullptr;
   if (out_) CloseHandle(static_cast<HANDLE>(out_)), out_ = nullptr;
+  if (wait == WAIT_FAILED) throw std::runtime_error(name_ + ": waiting for exit failed");
+  if (timed_out) throw std::runtime_error(name_ + ": exit timed out after " + std::to_string(timeout_ms) + " ms");
   return static_cast<int>(code);
 #else
   if (in_ >= 0) ::close(in_), in_ = -1;
   if (pid_ <= 0) return -1;
   int status = 0;
   pid_t rc = -1;
-  do {
-    rc = ::waitpid(static_cast<pid_t>(pid_), &status, 0);
-  } while (rc < 0 && errno == EINTR);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  for (;;) {
+    rc = ::waitpid(static_cast<pid_t>(pid_), &status, timeout_ms > 0 ? WNOHANG : 0);
+    if (rc < 0 && errno == EINTR) continue;
+    if (rc != 0) break;
+    if (std::chrono::steady_clock::now() >= deadline) {
+      timed_out = true;
+      if (::kill(static_cast<pid_t>(pid_), SIGKILL) != 0 && errno != ESRCH)
+        throw std::runtime_error(name_ + ": kill failed while waiting for exit");
+      do {
+        rc = ::waitpid(static_cast<pid_t>(pid_), &status, 0);
+      } while (rc < 0 && errno == EINTR);
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
   pid_ = 0;
   if (out_ >= 0) ::close(out_), out_ = -1;
+  if (timed_out) throw std::runtime_error(name_ + ": exit timed out after " + std::to_string(timeout_ms) + " ms");
   if (rc < 0) return -1;
   return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 #endif

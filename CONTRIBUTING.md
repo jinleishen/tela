@@ -51,6 +51,18 @@ H3_REQUIRE_CODEC_GAZER=1 ctest --test-dir build -L cpu --output-on-failure
 - **`BIG_CHIEF_UNSLOP` audit:** Run [BIG_CHIEF_UNSLOP](docs/HOUSE/BIG_CHIEF_UNSLOP.md) against [docs/CODING_STYLE.md](docs/CODING_STYLE.md) on big, architectural, multi-file, or external PRs (small `< 250`-line PRs are covered by automated CI above).
 - **Architectural specs and multi-file PRs:** Review with the House Code Auditors: [Simplicity](docs/HOUSE/AUDITOR_CODE_SIMPLICITY.md), [Maintainability](docs/HOUSE/AUDITOR_CODE_MAINTAINABILITY.md), [Extensibility](docs/HOUSE/AUDITOR_CODE_EXTENSIBILITY.md), and [Test Rigor](docs/HOUSE/AUDITOR_TEST_RIGOR.md).
 
+### Windows ARM64 cross-build
+
+Install MSVC ARM64 tools and CUDA 13.4 native development components plus `nvcc_cross_13.4`, `cudart_cross_13.4`, `cublas_cross_13.4`, and `nvml_dev_cross_13.4`. Run from the Visual Studio **x64_arm64 Cross Tools Command Prompt**, with CMake, Ninja, and CUDA `bin` on `PATH`:
+
+```powershell
+cmake -S native -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=ARM64 -DCMAKE_CUDA_ARCHITECTURES=121 -DH3_TESTS=ON -DCMAKE_CXX_COMPILER=cl
+cmake --build build-arm64 --target h3-cli test_core_oom_report --parallel 4
+dumpbin /headers build-arm64\tela.exe
+```
+
+Verify `AA64 machine (ARM64)`, not x64 or ARM64EC. Package CUDA runtime DLLs from `bin\arm64` and MSVC runtime DLLs from the ARM64 redistributable directory, never their x64 equivalents; retain `assets`, `presets`, and license notices. `test_core_oom_report.exe` uses synthetic monitoring subprocesses and can run without a GPU, but the ARM64 executable must be tested on Windows ARM64. A successful cross-build does not establish N1X rendering or driver compatibility.
+
 ## Required PR Shape
 
 Every pull request must include three sections:

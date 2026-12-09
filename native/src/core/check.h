@@ -25,6 +25,10 @@ struct GpuVramSnapshot {
   std::vector<GpuProcess> processes;
 };
 
+namespace detail {
+GpuVramSnapshot query_vram(int device, std::string_view cuda_bus, std::string_view smi = "nvidia-smi");
+}
+
 std::string format_oom(const GpuVramSnapshot& snap, std::string_view detail = {}, std::uint64_t self_pid = 0);
 std::string oom_message(int device, std::string_view detail = {});
 bool is_preflight_oom(const GpuVramSnapshot& snap, std::uint64_t min_free_mib, std::uint64_t self_pid = 0) noexcept;

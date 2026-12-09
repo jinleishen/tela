@@ -3,12 +3,12 @@
 #include "core/parse.h"
 
 #include <algorithm>
-#include <array>
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <unordered_map>
 
@@ -20,11 +20,7 @@ constexpr std::size_t k_max_proc_name = 48;
 constexpr std::uint64_t k_min_context_mib = 512;
 constexpr std::uint64_t k_min_other_proc_mib = 512;
 
-#ifdef _WIN32
-constexpr const char* k_null_err = " 2>nul";
-#else
-constexpr const char* k_null_err = " 2>/dev/null";
-#endif
+constexpr int k_smi_timeout_ms = 5000;
 
 std::string_view trim(std::string_view s) {
   while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.remove_prefix(1);
@@ -52,21 +48,25 @@ bool parse_u64(std::string_view s, std::uint64_t& out) {
   return ec == std::errc{} && ptr == s.data() + s.size();
 }
 
-std::vector<std::string> run_lines(const std::string& cmd) {
+bool parse_mib(std::string_view s, std::uint64_t& out) {
+  std::uint64_t mib = 0;
+  if (!parse_u64(s, mib) || mib >= std::numeric_limits<std::uint32_t>::max()) return false;
+  out = mib;
+  return true;
+}
+
+std::vector<std::string> run_lines(const std::vector<std::string>& args) {
   std::vector<std::string> lines;
-  std::FILE* fp = os::popen_cmd(cmd.c_str(), "r");
-  if (!fp) return lines;
-  std::array<char, 512> buf{};
-  std::string cur;
-  while (std::fgets(buf.data(), int(buf.size()), fp)) {
-    cur.append(buf.data());
-    if (!cur.empty() && cur.back() == '\n') {
-      lines.push_back(std::move(cur));
-      cur.clear();
-    }
+  try {
+    os::Process proc(args, false, true);
+    const auto bytes = proc.read_all(k_smi_timeout_ms);
+    const int code = proc.finish(k_smi_timeout_ms);
+    if (code != 0) throw std::runtime_error("exit code " + std::to_string(code));
+    std::istringstream input(std::string(bytes.begin(), bytes.end()));
+    for (std::string line; std::getline(input, line);) lines.push_back(std::move(line));
+  } catch (const std::runtime_error& e) {
+    std::fprintf(stderr, "[tela:warn] GPU monitoring (%s) unavailable: %s\n", args.at(1).c_str(), e.what());
   }
-  if (!cur.empty()) lines.push_back(std::move(cur));
-  (void)os::pclose_cmd(fp);
   return lines;
 }
 
@@ -144,20 +144,26 @@ bool bus_id_matches(std::string_view cuda_bus, std::string_view smi_bus) {
 }
 
 GpuVramSnapshot query_vram(int device) {
+  char bus_buf[64] = {};
+  if (cudaDeviceGetPCIBusId(bus_buf, sizeof(bus_buf), device) != cudaSuccess) {
+    (void)cudaGetLastError();
+    bus_buf[0] = '\0';
+  }
+  return detail::query_vram(device, bus_buf);
+}
+
+}
+
+GpuVramSnapshot detail::query_vram(int device, std::string_view cuda_bus, std::string_view smi) {
   GpuVramSnapshot snap;
   snap.device = device;
-  char bus_buf[64] = {};
-  std::string cuda_bus;
-  if (cudaDeviceGetPCIBusId(bus_buf, sizeof(bus_buf), device) == cudaSuccess) cuda_bus = bus_buf;
-  else (void)cudaGetLastError();
 
   const int phys_fallback = visible_gpu_index(device);
   int matched_phys = -1;
   std::string matched_uuid;
-  const std::string gpu_cmd =
-      std::string("nvidia-smi --query-gpu=index,pci.bus_id,uuid,name,memory.used,memory.free,memory.total "
-                  "--format=csv,noheader,nounits") +
-      k_null_err;
+  const std::vector<std::string> gpu_cmd = {
+      std::string(smi), "--query-gpu=index,pci.bus_id,uuid,name,memory.used,memory.free,memory.total",
+      "--format=csv,noheader,nounits"};
   for (const std::string& line : run_lines(gpu_cmd)) {
     const auto f = split_csv(line);
     if (f.size() < 7) continue;
@@ -179,16 +185,15 @@ GpuVramSnapshot query_vram(int device) {
 
   std::unordered_map<std::uint64_t, GpuProcess> by_pid;
   if (!matched_uuid.empty()) {
-    const std::string apps_cmd =
-        std::string("nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_gpu_memory "
-                    "--format=csv,noheader,nounits") +
-        k_null_err;
+    const std::vector<std::string> apps_cmd = {
+        std::string(smi), "--query-compute-apps=gpu_uuid,pid,process_name,used_gpu_memory",
+        "-i", std::to_string(matched_phys), "--format=csv,noheader,nounits"};
     for (const std::string& line : run_lines(apps_cmd)) {
       const auto f = split_csv(line);
       if (f.size() < 4 || f[0] != matched_uuid) continue;
       std::uint64_t pid = 0, mib = 0;
       if (!parse_u64(f[1], pid)) continue;
-      (void)parse_u64(f[3], mib);
+      (void)parse_mib(f[3], mib);
       auto& entry = by_pid[pid];
       entry.pid = pid;
       entry.used_mib += mib;
@@ -199,7 +204,8 @@ GpuVramSnapshot query_vram(int device) {
   std::uint64_t accounted = 0;
   for (const auto& [_, proc] : by_pid) accounted += proc.used_mib;
   if (matched_phys >= 0 && (by_pid.empty() || accounted + 256 < snap.used_mib)) {
-    const std::string pmon_cmd = std::string("nvidia-smi pmon -c 1 -s m") + k_null_err;
+    const std::vector<std::string> pmon_cmd = {
+        std::string(smi), "pmon", "-i", std::to_string(matched_phys), "-c", "1", "-s", "m"};
     for (const std::string& line : run_lines(pmon_cmd)) {
       const std::string_view sv = trim(line);
       if (sv.empty() || sv.front() == '#') continue;
@@ -209,7 +215,7 @@ GpuVramSnapshot query_vram(int device) {
       if (!(iss >> gpu_idx >> pid_s >> type_s >> fb_s >> ccpm_s >> cmd_s)) continue;
       if (gpu_idx != matched_phys) continue;
       std::uint64_t pid = 0, fb = 0;
-      if (!parse_u64(pid_s, pid) || !parse_u64(fb_s, fb) || fb == 0) continue;
+      if (!parse_u64(pid_s, pid) || !parse_mib(fb_s, fb) || fb == 0) continue;
       auto& entry = by_pid[pid];
       if (entry.pid == 0) {
         entry.pid = pid;
@@ -227,8 +233,6 @@ GpuVramSnapshot query_vram(int device) {
     return a.used_mib != b.used_mib ? a.used_mib > b.used_mib : a.pid < b.pid;
   });
   return snap;
-}
-
 }
 
 std::string format_oom(const GpuVramSnapshot& snap, std::string_view detail, std::uint64_t self_pid) {
