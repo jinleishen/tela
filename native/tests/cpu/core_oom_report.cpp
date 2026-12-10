@@ -170,12 +170,9 @@ int mock_smi(int argc, char** argv) {
 }
 
 void check_monitoring(const std::filesystem::path& self) {
-  check::ScratchDir scratch("oom_smi_process");
-  const auto smi = scratch.dir / (h3::os::k_is_windows ? "nvidia-smi.exe" : "nvidia-smi");
-  std::filesystem::copy_file(self, smi);
   check::EnvGuard vis_guard("CUDA_VISIBLE_DEVICES", "0");
   check::EnvGuard fail_guard("TELA_TEST_SMI_FAIL", "");
-  const auto snap = h3::detail::query_vram(0, "0000:01:00.0", smi.string());
+  const auto snap = h3::detail::query_vram(0, "0000:01:00.0", self.string());
   require(snap.total_mib == 6000 && snap.free_mib == 3000, "PCI match preserves device memory");
   require(snap.processes.size() == 5, "only matched GPU processes retained");
   require(snap.processes.front().pid == 103 && snap.processes.front().used_mib == 1024,
@@ -186,12 +183,12 @@ void check_monitoring(const std::filesystem::path& self) {
   }
   require(h3::is_preflight_oom(snap, 4096), "device-level memory safety remains enabled");
   h3::os::set_env("TELA_TEST_SMI_FAIL", "1");
-  const auto failed = h3::detail::query_vram(0, "0000:01:00.0", smi.string());
+  const auto failed = h3::detail::query_vram(0, "0000:01:00.0", self.string());
   require(failed.processes.size() == 4, "nonzero pmon exit must discard partial output");
   require(h3::is_preflight_oom(failed, 4096), "failed process query preserves device-level safety");
   h3::os::set_env("TELA_TEST_SMI_FAIL", "hang");
   const auto start = std::chrono::steady_clock::now();
-  const auto stalled = h3::detail::query_vram(0, "0000:01:00.0", smi.string());
+  const auto stalled = h3::detail::query_vram(0, "0000:01:00.0", self.string());
   require(std::chrono::steady_clock::now() - start < std::chrono::seconds(8), "pmon deadline bounds preflight");
   require(stalled.processes.size() == 4 && h3::is_preflight_oom(stalled, 4096),
           "stalled pmon preserves device-level safety");

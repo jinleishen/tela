@@ -5,9 +5,14 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/package_windows.ps1"
+      - "scripts/test_package_windows.py"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -42,6 +47,16 @@ jobs:
             win_dll_subdir: 'bin\x64'
             l2_hints: "true"
           - runner: windows-2022
+            os_label: windows-arm64
+            cuda_tag: cu134
+            cuda_ver: "13.4"
+            cuda_major: "13"
+            cuda_env_suffix: "V13_4"
+            win_installer_url: "https://developer.download.nvidia.com/compute/cuda/13.4.3/network_installers/cuda_13.4.3_windows_x86_64_network.exe"
+            win_installer_args: "-s nvcc_13.4 crt_13.4 nvvm_13.4 cudart_13.4 cublas_13.4 cublas_dev_13.4 nvml_dev_13.4 nvcc_cross_13.4 cudart_cross_13.4 cublas_cross_13.4 nvml_dev_cross_13.4"
+            win_dll_subdir: 'bin\arm64'
+            l2_hints: "true"
+          - runner: windows-2022
             os_label: windows-x86_64
             cuda_tag: cu128
             cuda_ver: "12.8"
@@ -55,6 +70,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Test Windows architecture and dependency packaging guards
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python scripts/test_package_windows.py
+          if ($LASTEXITCODE -ne 0) { throw "Packaging regression failed" }
 
       - name: Install Linux toolchain (g++-13, Ninja, CMake, CUDA ${{ matrix.cuda_ver }})
         if: runner.os == 'Linux'
@@ -84,6 +106,25 @@ jobs:
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" >> "$GITHUB_ENV"
 
+      - name: Ensure MSVC ARM64 cross tools are installed
+        if: matrix.os_label == 'windows-arm64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw "Visual Studio not found" }
+          $component = "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
+          $ready = & $vswhere -latest -products * -requires $component -property installationPath
+          if (-not $ready) {
+            $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
+            $p = Start-Process $installer -ArgumentList @("modify", "--installPath", "`"$vs`"", "--add", $component, "--quiet", "--norestart") -Wait -PassThru
+            if ($p.ExitCode -notin 0, 3010) { throw "MSVC ARM64 installation failed: $($p.ExitCode)" }
+          }
+          if (-not (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\arm64\cl.exe")) {
+            throw "MSVC Hostx64 ARM64 compiler is missing"
+          }
+
       - name: Install Windows CUDA ${{ matrix.cuda_ver }} Toolkit
         if: runner.os == 'Windows'
         shell: pwsh
@@ -109,7 +150,7 @@ jobs:
           }
 
       - name: Install Windows ffmpeg (for media, serve RGBA mask, and sampler tests)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.os_label != 'windows-arm64'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -132,7 +173,7 @@ jobs:
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: x64
+          arch: ${{ matrix.os_label == 'windows-arm64' && 'amd64_arm64' || 'x64' }}
 
       - name: Build CodecOPSD codec gazer (patched FFmpeg 5.1, Linux only)
         if: runner.os == 'Linux'
@@ -141,11 +182,12 @@ jobs:
           set -euo pipefail
           scripts/build_codec_gazer.sh "$RUNNER_TEMP/codec_gazer"
 
-      - name: Configure CMake (fatbin sm_86;sm_89;sm_120)
+      - name: Configure CMake (ARM64 sm_121; other platforms sm_86;sm_89;sm_120)
         shell: bash
         run: |
           set -euo pipefail
           EXTRA_FLAGS=()
+          CUDA_ARCHS="86;89;120"
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
             EXTRA_FLAGS+=(
               -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
@@ -158,9 +200,13 @@ jobs:
               -DCMAKE_CXX_COMPILER=cl
             )
           fi
+          if [[ "${{ matrix.os_label }}" == "windows-arm64" ]]; then
+            CUDA_ARCHS="121"
+            EXTRA_FLAGS+=(-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=ARM64)
+          fi
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
+            -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHS" \
             -DH3_TESTS=ON \
             ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
 
@@ -171,6 +217,7 @@ jobs:
           cmake --build build --parallel
 
       - name: Run CPU unit tests (engine_codecopsd must exercise the codec gazer on Linux)
+        if: matrix.os_label != 'windows-arm64'
         shell: bash
         run: |
           set -euo pipefail
@@ -235,30 +282,28 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cmake --install build --prefix stage
-          $dllDir = "$env:CUDA_PATH\${{ matrix.win_dll_subdir }}"
-          Copy-Item "$dllDir\cudart64_${{ matrix.cuda_major }}.dll" stage\bin\
-          Copy-Item "$dllDir\cublasLt64_${{ matrix.cuda_major }}.dll" stage\bin\
-          Copy-Item LICENSE, THIRD_PARTY_NOTICES.txt stage\
-          foreach ($f in @("stage\LICENSE", "stage\THIRD_PARTY_NOTICES.txt")) {
-            if (-not (Test-Path $f) -or ((Get-Item $f).Length -eq 0)) { throw "Missing compliance file $f" }
-          }
+          $arch = if ("${{ matrix.os_label }}" -eq "windows-arm64") { "arm64" } else { "x64" }
+          $crt = Get-ChildItem "$env:VCToolsRedistDir\$arch\Microsoft.VC*.CRT" -Directory | Select-Object -First 1
+          if (-not $crt) { throw "MSVC $arch redistributable directory not found" }
+          .\scripts\package_windows.ps1 -BuildDir build -StageDir stage -DistDir dist -Architecture $arch -CudaTag "${{ matrix.cuda_tag }}" -CudaDllDir "$env:CUDA_PATH\${{ matrix.win_dll_subdir }}" -CrtDir $crt.FullName
+
+      - name: Verify native x64 package startup
+        if: runner.os == 'Windows' && matrix.os_label != 'windows-arm64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           $helpOut = (& .\stage\bin\tela.exe --help 2>&1 | Out-String)
-          if ($helpOut -notmatch "usage:") { throw "tela.exe --help did not print usage" }
+          if ($LASTEXITCODE -ne 0 -or $helpOut -notmatch "usage:") { throw "Packaged tela.exe --help failed" }
+          & .\stage\bin\test_core_oom_report.exe
+          if ($LASTEXITCODE -ne 0) { throw "Packaged monitoring regression failed" }
+          # doctor may return nonzero on GPU-less runners; metadata is still required.
           $doctorJson = (& .\stage\bin\tela.exe doctor --json 2>$null | Out-String)
           $global:LASTEXITCODE = 0
-          Write-Host $doctorJson
-          if ($doctorJson -notmatch '"cuda_toolkit"\s*:\s*"${{ matrix.cuda_ver }}"') {
-            throw "Expected cuda_toolkit=${{ matrix.cuda_ver }} in tela.exe doctor --json"
+          if ($doctorJson -notmatch '"cuda_toolkit"\s*:\s*"${{ matrix.cuda_ver }}"' -or
+              $doctorJson -notmatch '"l2_hints"\s*:\s*${{ matrix.l2_hints }}') {
+            throw "Packaged CUDA build metadata mismatch: $doctorJson"
           }
-          if ($doctorJson -notmatch '"l2_hints"\s*:\s*${{ matrix.l2_hints }}') {
-            throw "Expected l2_hints=${{ matrix.l2_hints }} in tela.exe doctor --json"
-          }
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item .\stage\bin\tela_w4a4.dll "dist\tela_w4a4-windows-x86_64-${{ matrix.cuda_tag }}.dll"
-          Remove-Item -Force .\stage\bin\tela_w4a4.dll -ErrorAction SilentlyContinue
-          Remove-Item -Force .\stage\lib\tela_w4a4.lib -ErrorAction SilentlyContinue
-          Compress-Archive -Path stage\bin, stage\lib, stage\assets, stage\presets, stage\include, stage\LICENSE, stage\THIRD_PARTY_NOTICES.txt -DestinationPath "dist\tela-windows-x86_64-${{ matrix.cuda_tag }}.zip" -Force
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -267,9 +312,41 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  arm64-smoke:
+    name: Native Windows ARM64 package smoke test (no GPU)
+    needs: build
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-windows-arm64-cu134
+          path: dist
+      - name: Extract and run native package without a toolkit on PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne "Arm64") {
+            throw "Expected a native Windows ARM64 runner"
+          }
+          Expand-Archive dist\tela-windows-arm64-cu134.zip -DestinationPath package
+          Get-Content package\SHA256SUMS.txt | ForEach-Object {
+            $hash, $relative = $_ -split "  ", 2
+            if ((Get-FileHash -LiteralPath (Join-Path package $relative) -Algorithm SHA256).Hash -ne $hash) {
+              throw "Package checksum mismatch: $relative"
+            }
+          }
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $helpOut = (& .\package\bin\tela.exe --help 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $helpOut -notmatch "usage:") { throw "Native ARM64 CLI startup failed" }
+          & .\package\bin\test_core_oom_report.exe
+          if ($LASTEXITCODE -ne 0) { throw "Native ARM64 monitoring regression failed" }
+
   release:
     name: Package SHA256SUMS & Publish Release
-    needs: build
+    if: github.event_name != 'pull_request'
+    needs: [build, arm64-smoke]
+    permissions:
+      contents: write
     runs-on: ubuntu-22.04
     steps:
       - name: Download all artifacts
@@ -306,6 +383,7 @@ jobs:
             ### CUDA Builds
 
             - **`cu134` (recommended, NVIDIA driver CUDA 13.0+ / R580+):** `tela-linux-x86_64-cu134.tar.gz` and `tela-windows-x86_64-cu134.zip` — built with CUDA 13.4 (`L2::cache_hint` enabled).
+            - **Windows ARM64 (CUDA 13.4, sm_121):** `tela-windows-arm64-cu134.zip` contains native ARM64 executables and matching runtime DLLs. Download this archive explicitly on Windows ARM64; the installer scripts currently select x86_64 artifacts.
             - **`cu128` (fallback, NVIDIA driver CUDA 12.8+ / R570+):** `tela-linux-x86_64-cu128.tar.gz` and `tela-windows-x86_64-cu128.zip`. Unsuffixed legacy archives (`tela-linux-x86_64.tar.gz`, `tela-windows-x86_64.zip`) alias `cu128` for backwards compatibility.
 
             `install.sh` and `install.ps1` inspect `nvidia-smi` and select `cu134` or `cu128` automatically (override with `TELA_CUDA=cu134|cu128`).

@@ -53,15 +53,58 @@ H3_REQUIRE_CODEC_GAZER=1 ctest --test-dir build -L cpu --output-on-failure
 
 ### Windows ARM64 cross-build
 
-Install MSVC ARM64 tools and CUDA 13.4 native development components plus `nvcc_cross_13.4`, `cudart_cross_13.4`, `cublas_cross_13.4`, and `nvml_dev_cross_13.4`. Run from the Visual Studio **x64_arm64 Cross Tools Command Prompt**, with CMake, Ninja, and CUDA `bin` on `PATH`:
+Use an x64 Windows build host with Visual Studio 2022 or newer, the Desktop C++ workload, Windows SDK, CMake 3.28+, Ninja, and the **MSVC ARM64/ARM64EC build tools** component (`Microsoft.VisualStudio.Component.VC.Tools.ARM64`). The output below is native ARM64, not ARM64EC. CUDA 12.8 is not a Windows ARM64 build target.
+
+Install CUDA 13.4 native development components **and** its cross components. For example, from PowerShell (the installer requires elevation):
 
 ```powershell
-cmake -S native -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=ARM64 -DCMAKE_CUDA_ARCHITECTURES=121 -DH3_TESTS=ON -DCMAKE_CXX_COMPILER=cl
-cmake --build build-arm64 --target h3-cli test_core_oom_report --parallel 4
-dumpbin /headers build-arm64\tela.exe
+$url = "https://developer.download.nvidia.com/compute/cuda/13.4.3/network_installers/cuda_13.4.3_windows_x86_64_network.exe"
+$installer = Join-Path $env:TEMP "cuda_13.4.3_windows_x86_64_network.exe"
+Invoke-WebRequest $url -OutFile $installer
+$components = "-s nvcc_13.4 crt_13.4 nvvm_13.4 cudart_13.4 cublas_13.4 cublas_dev_13.4 nvml_dev_13.4 nvcc_cross_13.4 cudart_cross_13.4 cublas_cross_13.4 nvml_dev_cross_13.4"
+$p = Start-Process $installer -ArgumentList $components -Verb RunAs -Wait -PassThru
+if ($p.ExitCode -ne 0) { throw "CUDA installation failed: $($p.ExitCode)" }
 ```
 
-Verify `AA64 machine (ARM64)`, not x64 or ARM64EC. Package CUDA runtime DLLs from `bin\arm64` and MSVC runtime DLLs from the ARM64 redistributable directory, never their x64 equivalents; retain `assets`, `presets`, and license notices. `test_core_oom_report.exe` uses synthetic monitoring subprocesses and can run without a GPU, but the ARM64 executable must be tested on Windows ARM64. A successful cross-build does not establish N1X rendering or driver compatibility.
+Open the Visual Studio **x64_arm64 Cross Tools Command Prompt**, then start `pwsh` from that prompt to retain its environment. In the repository root, run:
+
+```powershell
+$ErrorActionPreference = "Stop"
+$env:CUDA_PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
+$env:CUDACXX = "$env:CUDA_PATH\bin\nvcc.exe"
+$env:PATH = "$env:CUDA_PATH\bin;$env:PATH"
+foreach ($file in @("$env:CUDA_PATH\lib\arm64\cublasLt.lib", "$env:CUDA_PATH\bin\arm64\cublasLt64_13.dll")) {
+    if (-not (Test-Path $file)) { throw "Missing CUDA ARM64 cross component: $file" }
+}
+cmake -S native -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=ARM64 -DCMAKE_CUDA_ARCHITECTURES=121 -DH3_TESTS=ON -DCMAKE_CXX_COMPILER=cl
+if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+cmake --build build-arm64 --target h3-cli h3 tela_w4a4 test_core_oom_report --parallel 4
+if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+dumpbin /headers build-arm64\tela.exe
+if ($LASTEXITCODE -ne 0) { throw "PE inspection failed" }
+$crt = Get-ChildItem "$env:VCToolsRedistDir\arm64\Microsoft.VC*.CRT" -Directory | Select-Object -First 1
+if (-not $crt) { throw "MSVC ARM64 redistributable directory not found" }
+.\scripts\package_windows.ps1 -BuildDir build-arm64 -StageDir stage-arm64 -DistDir dist-arm64 -Architecture arm64 -CudaTag cu134 -CudaDllDir "$env:CUDA_PATH\bin\arm64" -CrtDir $crt.FullName
+```
+
+Use a fresh staging directory. The packaging script checks PE machine types and imported DLL closure, bundles matching CUDA and MSVC runtimes, retains assets/presets/headers/notices, and writes per-file SHA256 checksums. It excludes the optional x64 `vcruntime140_1.dll` shipped in some ARM64 redistributable directories and fails if any payload actually imports an unbundled DLL. Outputs are `dist-arm64\tela-windows-arm64-cu134.zip` and the separate `tela_w4a4-windows-arm64-cu134.dll` (standalone DLL consumers must provide the matching runtimes).
+
+On a **Windows ARM64** machine, extract the complete ZIP and run the following from the extracted directory. The synthetic monitoring regression does not require a GPU or model. Do not execute ARM64 binaries on the x64 build host.
+
+```powershell
+.\bin\tela.exe --help
+if ($LASTEXITCODE -ne 0) { throw "Native CLI startup failed" }
+.\bin\test_core_oom_report.exe
+if ($LASTEXITCODE -ne 0) { throw "Monitoring regression failed" }
+Get-Content .\SHA256SUMS.txt | ForEach-Object {
+    $hash, $relative = $_ -split "  ", 2
+    if ((Get-FileHash -LiteralPath $relative -Algorithm SHA256).Hash -ne $hash) { throw "Checksum mismatch: $relative" }
+}
+```
+
+The release workflow cross-builds on `windows-2022` and runs package startup plus the monitoring regression on `windows-11-arm` without CUDA on `PATH`. Cross-built tests are not run on the x64 host; the existing x64/Linux CPU suites remain unchanged. Pull requests changing the workflow or packager run build/package checks without publishing a release. ARM64 release publication also waits for its native smoke test.
+
+This package targets CUDA `sm_121`; a cross-build and CPU smoke test do not establish rendering compatibility for every ARM64 GPU/OS combination. Runtime rendering still requires a compatible NVIDIA driver and FFmpeg/ffprobe. Download the ARM64 archive explicitly: the installer scripts currently select x86_64 release assets.
 
 ## Required PR Shape
 
