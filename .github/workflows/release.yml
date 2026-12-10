@@ -78,6 +78,21 @@ jobs:
           python scripts/test_package_windows.py
           if ($LASTEXITCODE -ne 0) { throw "Packaging regression failed" }
 
+      - name: Select Python for the ARM64 cross-build toolchain
+        if: matrix.os_label == 'windows-arm64'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CMake with Windows ARM64 CUDA library discovery
+        if: matrix.os_label == 'windows-arm64'
+        shell: pwsh
+        run: |
+          python -m pip install cmake==4.3.1
+          if ($LASTEXITCODE -ne 0) { throw "CMake 4.3.1 installation failed" }
+          cmake --version
+          if ($LASTEXITCODE -ne 0) { throw "CMake is unavailable" }
+
       - name: Install Linux toolchain (g++-13, Ninja, CMake, CUDA ${{ matrix.cuda_ver }})
         if: runner.os == 'Linux'
         shell: bash
@@ -209,6 +224,18 @@ jobs:
             -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHS" \
             -DH3_TESTS=ON \
             ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
+
+      - name: Verify resolved CUDA import libraries target ARM64
+        if: matrix.os_label == 'windows-arm64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($library in @("cudart", "cublasLt", "nvml")) {
+            $entry = @(Select-String -Path build\CMakeCache.txt -Pattern "^CUDA_${library}_LIBRARY:FILEPATH=")
+            if ($entry.Count -ne 1 -or $entry[0].Line -notmatch '[/\\]lib[/\\]arm64[/\\]') {
+              throw "CUDA $library must resolve to lib/arm64, got: $entry"
+            }
+          }
 
       - name: Build binaries, shared libraries, and CPU tests
         shell: bash

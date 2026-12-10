@@ -53,7 +53,7 @@ H3_REQUIRE_CODEC_GAZER=1 ctest --test-dir build -L cpu --output-on-failure
 
 ### Windows ARM64 cross-build
 
-Use an x64 Windows build host with Visual Studio 2022 or newer, the Desktop C++ workload, Windows SDK, CMake 3.28+, Ninja, and the **MSVC ARM64/ARM64EC build tools** component (`Microsoft.VisualStudio.Component.VC.Tools.ARM64`). The output below is native ARM64, not ARM64EC. CUDA 12.8 is not a Windows ARM64 build target.
+Use an x64 Windows build host with Visual Studio 2022 or newer, the Desktop C++ workload, Windows SDK, CMake 4.3.1, Ninja, and the **MSVC ARM64/ARM64EC build tools** component (`Microsoft.VisualStudio.Component.VC.Tools.ARM64`). The output below is native ARM64, not ARM64EC. CUDA 12.8 is not a Windows ARM64 build target. Older CMake toolkit discovery (including the hosted runner's 3.31) can select x64 CUDA libraries when both architectures are installed.
 
 Install CUDA 13.4 native development components **and** its cross components. For example, from PowerShell (the installer requires elevation):
 
@@ -70,6 +70,10 @@ Open the Visual Studio **x64_arm64 Cross Tools Command Prompt**, then start `pws
 
 ```powershell
 $ErrorActionPreference = "Stop"
+python -m pip install cmake==4.3.1
+if ($LASTEXITCODE -ne 0) { throw "CMake installation failed" }
+cmake --version
+if ($LASTEXITCODE -ne 0) { throw "CMake is unavailable" }
 $env:CUDA_PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
 $env:CUDACXX = "$env:CUDA_PATH\bin\nvcc.exe"
 $env:PATH = "$env:CUDA_PATH\bin;$env:PATH"
@@ -78,6 +82,12 @@ foreach ($file in @("$env:CUDA_PATH\lib\arm64\cublasLt.lib", "$env:CUDA_PATH\bin
 }
 cmake -S native -B build-arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=ARM64 -DCMAKE_CUDA_ARCHITECTURES=121 -DH3_TESTS=ON -DCMAKE_CXX_COMPILER=cl
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+foreach ($library in @("cudart", "cublasLt", "nvml")) {
+    $entry = @(Select-String -Path build-arm64\CMakeCache.txt -Pattern "^CUDA_${library}_LIBRARY:FILEPATH=")
+    if ($entry.Count -ne 1 -or $entry[0].Line -notmatch '[/\\]lib[/\\]arm64[/\\]') {
+        throw "CUDA $library did not resolve to lib/arm64"
+    }
+}
 cmake --build build-arm64 --target h3-cli h3 tela_w4a4 test_core_oom_report --parallel 4
 if ($LASTEXITCODE -ne 0) { throw "Build failed" }
 dumpbin /headers build-arm64\tela.exe
