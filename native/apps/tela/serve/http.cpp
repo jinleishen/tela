@@ -2,6 +2,7 @@
 
 #include "engine/options.h"
 #include "engine/pipeline.h"
+#include "serve/auth.h"
 
 #include <cuda_runtime.h>
 
@@ -26,7 +27,7 @@
 namespace h3::cli {
 
 bool has_header_crlf(std::string_view value) noexcept {
-  return value.find('\r') != std::string_view::npos || value.find('\n') != std::string_view::npos;
+  return auth::has_crlf(value);
 }
 
 std::pair<std::string, int> parse_listen_addr(std::string_view addr) {
@@ -112,10 +113,18 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   const auto t0 = Clock::now();
   const RefBundle refs = parse_refs(job.refs);
   check_audio_ref_mode(refs.audios.size(), job.options);
-  const LoadedRefs media = load_render_refs(refs, job.frames);
 
   const std::string req_model = !job.model.empty() ? job.model : find_option_value(job.options, "checkpoint");
-  std::string resolved_ckpt = st.policy.startup_checkpoint, target_family = st.policy.startup_family;
+  const std::string job_up = find_option_value(job.options, "upscaler");
+  const std::string job_up_low = ascii_lower(job_up);
+  const bool has_job_upscaler = !job_up.empty() && job_up_low != "off" && job_up_low != "none";
+  const bool standalone_http_upscale =
+      req_model.empty() &&
+      (st.policy.startup_is_upscaler || (has_job_upscaler && job.prompt.empty() && !has_prompt_source(job.options)));
+  const LoadedRefs media = load_render_refs(refs, job.frames, standalone_http_upscale ? 0.0 : 24.0);
+
+  std::string resolved_ckpt = standalone_http_upscale ? std::string{} : st.policy.startup_checkpoint;
+  std::string target_family = standalone_http_upscale ? std::string{} : st.policy.startup_family;
   if (!req_model.empty() && ascii_lower(req_model) != "default" && ascii_lower(req_model) != "tela") {
     const fs::path ckpt_path = parse::resolve_model(req_model, "diffusion_models", st.model_roots, "checkpoint");
     resolved_ckpt = ckpt_path.string();
@@ -166,6 +175,8 @@ serve_detail::ServerCore::ServerCore(RenderBackend b, std::string h, int p, int 
       default_model(backend.default_model) {
   if (has_header_crlf(backend.cors_origin))
     throw BadRequest("cors_origin must not contain CR or LF characters", "cors_origin");
+  if (has_header_crlf(backend.api_key))
+    throw BadRequest("api_key must not contain CR or LF characters", "api_key");
   ready.store(backend.initially_ready, std::memory_order_release);
   if (backend.work_dir.empty()) {
     work_dir = fs::temp_directory_path() / ("tela_serve_" + std::to_string(os::process_id()) + "_" + std::to_string(random_seed()));
@@ -295,6 +306,13 @@ int serve(const ServeConfig& cfg) {
   HttpServer server(std::move(backend), cfg.host, cfg.port);
   server.start();
   std::fprintf(stderr, "tela serve: listening on %s:%d gpu=%s (loading weights...)\n", server.host().c_str(), server.port(), gpu_name.c_str());
+  if (cfg.api_key.empty() && !auth::is_loopback_host(server.host())) {
+    std::fprintf(stderr,
+                 "tela serve: warning: listening on %s with no --api-key: anyone able to reach this port can submit renders\n",
+                 server.host().c_str());
+  } else if (!cfg.api_key.empty()) {
+    std::fprintf(stderr, "tela serve: API key required on /v1/* routes\n");
+  }
   std::fflush(stderr);
 
   std::thread loader([&] {
@@ -320,6 +338,11 @@ int serve(const ServeConfig& cfg) {
       engine::ModelSpec sp{};
       if (!st.policy.startup_checkpoint.empty()) { if (auto p = probe_cached(st.policy.startup_checkpoint)) sp = p->spec; }
       else sp = {init_spec.family ? init_spec.family : "", 0, 16, init_spec.latent_c, init_spec.fps, init_spec.fps > 0.f, false};
+      {
+        std::lock_guard<std::mutex> rlk(st.render_mu);
+        st.policy.startup_is_upscaler = sp.is_upscaler;
+        st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
+      }
       { std::lock_guard<std::mutex> lk(meta_mu); active_model = loaded_name; startup_spec = sp; }
       if (!loaded_name.empty()) server.set_default_model(loaded_name);
       server.set_ready(true);
@@ -340,16 +363,17 @@ int serve(const ServeConfig& cfg) {
   return 0;
 }
 
-namespace http {
-
-int run(const std::vector<std::string>& args) {
+ServeConfig parse_serve_args(const std::vector<std::string>& args) {
   ServeConfig cfg;
-  cfg.api_key = os::env_var("TELA_API_KEY");
   cfg.cors_origin = os::env_var("TELA_CORS_ORIGIN");
   if (const std::string wd = os::env_var("TELA_WORK_DIR"); !wd.empty()) cfg.work_dir = wd;
   if (const std::string ls = os::env_var("TELA_LISTEN"); !ls.empty()) std::tie(cfg.host, cfg.port) = parse_listen_addr(ls);
 
   bool has_crf = false;
+  bool has_api_key = false;
+  bool has_api_key_file = false;
+  std::string raw_api_key;
+  std::string api_key_file;
   for (FlagCursor cur{args, 0, false}; !cur.done();) {
     auto [key, eq] = cur.next();
     if (key == "port") {
@@ -357,7 +381,8 @@ int run(const std::vector<std::string>& args) {
       if (cfg.port <= 0 || cfg.port > 65535) usage("--port must be in 1..65535");
     } else if (key == "listen") std::tie(cfg.host, cfg.port) = parse_listen_addr(cur.need(key, eq));
     else if (key == "device") { const std::string v = cur.need(key, eq); cfg.device = parse_flag_int<int>(key, v); cfg.engine_options.push_back("device=" + v); }
-    else if (key == "api-key") cfg.api_key = cur.need(key, eq);
+    else if (key == "api-key") { has_api_key = true; raw_api_key = cur.need(key, eq); }
+    else if (key == "api-key-file") { has_api_key_file = true; api_key_file = cur.need(key, eq); }
     else if (key == "cors-origin") { cfg.cors_origin = cur.need(key, eq); if (has_header_crlf(cfg.cors_origin)) usage("--cors-origin must not contain CR or LF"); }
     else if (key == "work-dir") cfg.work_dir = cur.need(key, eq);
     else if (key == "job-ttl-s") { cfg.job_ttl_s = parse_flag_int<int>(key, cur.need(key, eq)); if (cfg.job_ttl_s < 0) usage("--job-ttl-s must be 0 or more"); }
@@ -369,8 +394,19 @@ int run(const std::vector<std::string>& args) {
     else if (key == "allow-legacy-render") cfg.allow_legacy_render = eq ? parse::toggle(key, *eq) : true;
     else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, has_crf)) push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
+  cfg.api_key = auth::resolve_key(has_api_key, raw_api_key, has_api_key_file, api_key_file, os::env_var("TELA_API_KEY"));
   resolve_video_encode(cfg.video_encode, has_crf);
-  return serve(cfg);
+  return cfg;
+}
+
+namespace http {
+
+int run(const std::vector<std::string>& args) {
+  if (!args.empty() && (args[0] == "--help" || args[0] == "-h")) {
+    std::printf("sfumato tela %s (abi v%u)\n%s\n", H3_VERSION, h3_abi_version(), usage_text().c_str());
+    return 0;
+  }
+  return serve(parse_serve_args(args));
 }
 
 }

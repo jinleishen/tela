@@ -119,7 +119,7 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     std::string norm = ascii_lower(key);
     std::replace(norm.begin(), norm.end(), '_', '-');
 
-    if (norm == "ref") {
+    if (norm == "ref" || norm == "input") {
       const std::string val = cur.need(key, eq);
       cli.spec.refs.push_back(val);
       cli.refs.add(val);
@@ -141,11 +141,18 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       cli.spec.refs.push_back(val);
       cli.refs.sheets.push_back({val, 0.0, 0});
     } else if (norm == "audio") {
-      const std::string val = cur.need(key, eq);
-      if (is_audio_mode_word(val)) apply_spec_field(cli.spec, "audio", ascii_lower(val), SpecPolicy::local_fs);
-      else {
-        cli.spec.refs.push_back(val);
-        cli.refs.audios.push_back(val);
+      try {
+        const AudioSpec parsed = parse_audio_spec(cur.need(key, eq));
+        if (parsed.is_mode) {
+          apply_spec_field(cli.spec, "audio", parsed.option_value, SpecPolicy::local_fs);
+        } else {
+          cli.spec.refs.push_back(parsed.path);
+          cli.refs.audios.push_back(parsed.path);
+          if (!parsed.option_value.empty())
+            apply_spec_field(cli.spec, "audio", parsed.option_value, SpecPolicy::local_fs);
+        }
+      } catch (const std::exception& e) {
+        usage(e.what());
       }
     } else if (norm == "output") {
       cli.output = cur.need(key, eq);
@@ -184,7 +191,9 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   for (const fs::path& list : guide_lists) {
     std::ifstream in(list);
     if (!in) throw std::runtime_error("cannot read " + list.string());
-    for (std::string line; std::getline(in, line);) {
+    bool first_line = true;
+    for (std::string line; std::getline(in, line); first_line = false) {
+      if (first_line && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
       const std::string_view t = parse::trim(line);
       if (!t.empty() && t.front() != '#') cli.batch_guides.emplace_back(t);
     }
@@ -204,9 +213,13 @@ std::vector<ShotEntry> load_shots_json(const std::string& raw) {
   std::string text;
   if (!raw.empty() && raw.front() == '@') {
     text = resolve_prompt_text(raw);
+  } else if (raw.empty() || raw.front() == '[' || raw.front() == '{' ||
+             raw.find('\n') != std::string::npos || raw.find('\r') != std::string::npos ||
+             raw.find('\0') != std::string::npos) {
+    text = raw;
   } else {
     std::error_code ec;
-    text = fs::is_regular_file(fs::path(raw), ec) ? resolve_prompt_text("@" + raw) : raw;
+    text = fs::is_regular_file(path_from_utf8(raw), ec) ? resolve_prompt_text("@" + raw) : raw;
   }
   const nlohmann::json doc = nlohmann::json::parse(text);
   const nlohmann::json* arr = doc.is_array() ? &doc
@@ -257,13 +270,60 @@ void validate_shot_media_upfront(const std::vector<ShotEntry>& shots) {
   }
 }
 
+struct ProbedCliTarget {
+  engine::Options parsed;
+  fs::path checkpoint;
+  std::optional<engine::ProbedModel> probed;
+  bool standalone_upscaler = false;
+};
+
+ProbedCliTarget probe_cli_target(const std::vector<std::string>& options) {
+  ProbedCliTarget out;
+  std::vector<std::string_view> views;
+  views.reserve(options.size());
+  for (const std::string& o : options) views.emplace_back(o);
+  try {
+    out.parsed = engine::parse(views);
+    engine::apply_env_defaults(out.parsed);
+  } catch (...) {
+    return out;
+  }
+  const auto roots = parse::model_search_roots(out.parsed.has_explicit_models ? out.parsed.models : fs::path{});
+  if (!out.parsed.checkpoint.empty()) {
+    out.checkpoint = out.parsed.checkpoint;
+    try {
+      out.checkpoint = parse::resolve_model(out.checkpoint, "diffusion_models", roots, "checkpoint");
+    } catch (...) {}
+  } else if (out.parsed.upscaler) {
+    out.standalone_upscaler = true;
+    try {
+      out.checkpoint = engine::resolve_upscaler_path(out.parsed.upscaler->checkpoint, roots);
+    } catch (...) {}
+  } else {
+    for (const engine::Family& f : engine::families()) {
+      if (f.find_default_ckpt) {
+        if (const fs::path cand = f.find_default_ckpt(roots, false); !cand.empty()) {
+          out.checkpoint = cand;
+          break;
+        }
+      }
+    }
+  }
+  if (!out.checkpoint.empty()) out.probed = probe_cached(out.checkpoint);
+  return out;
+}
+
 void run_dry_run(const RenderCli& cli) {
+  const ProbedCliTarget target = probe_cli_target(cli.spec.options);
+  const bool need_prompt = target.probed ? target.probed->spec.requires_prompt : !target.standalone_upscaler;
+
   std::vector<ShotEntry> shots;
   if (!cli.shots.empty()) {
     shots = load_shots_json(cli.shots);
     validate_shot_media_upfront(shots);
   } else if (cli.request.empty()) {
-    if (!cli.has_prompt || cli.spec.prompt.empty()) usage("--prompt is missing");
+    if (need_prompt && (!cli.has_prompt || cli.spec.prompt.empty()) && !has_prompt_source(cli.spec.options))
+      usage("--prompt is missing");
     for (const fs::path& g : cli.batch_guides) engine::check_file(g, "guide");
     validate_local_media_inputs(cli.spec);
   } else {
@@ -276,23 +336,8 @@ void run_dry_run(const RenderCli& cli) {
   engine::Options parsed = engine::parse(views);
   engine::apply_env_defaults(parsed);
 
-  const auto roots = parse::model_search_roots(parsed.has_explicit_models ? parsed.models : fs::path{});
-  fs::path resolved_ckpt = parsed.checkpoint;
-  if (!resolved_ckpt.empty()) {
-    try {
-      resolved_ckpt = parse::resolve_model(resolved_ckpt, "diffusion_models", roots, "checkpoint");
-    } catch (...) {}
-  } else {
-    for (const engine::Family& f : engine::families()) {
-      if (f.find_default_ckpt) {
-        if (const fs::path cand = f.find_default_ckpt(roots, false); !cand.empty()) {
-          resolved_ckpt = cand;
-          break;
-        }
-      }
-    }
-  }
-  const auto probed = resolved_ckpt.empty() ? std::nullopt : probe_cached(resolved_ckpt);
+  const fs::path& resolved_ckpt = target.checkpoint;
+  const auto& probed = target.probed;
   if (probed && probed->family && probed->family->validate) {
     engine::Options check_opts = parsed;
     check_opts.checkpoint = resolved_ckpt;
@@ -458,7 +503,11 @@ void run_request(const RenderCli& cli) {
 }
 
 void run_clips(const RenderCli& cli) {
-  if (!cli.has_prompt || cli.spec.prompt.empty()) usage("--prompt is missing");
+  const ProbedCliTarget pre_target = probe_cli_target(cli.spec.options);
+  const auto& pre_probed = pre_target.probed;
+  const bool need_prompt = pre_probed ? pre_probed->spec.requires_prompt : !pre_target.standalone_upscaler;
+  if (need_prompt && (!cli.has_prompt || cli.spec.prompt.empty()) && !has_prompt_source(cli.spec.options))
+    usage("--prompt is missing");
   for (const fs::path& g : cli.batch_guides) engine::check_file(g, "guide");
   validate_local_media_inputs(cli.spec);
 
@@ -472,14 +521,20 @@ void run_clips(const RenderCli& cli) {
   const bool is_batch = !cli.batch_guides.empty();
   const std::size_t run_count = is_batch ? cli.batch_guides.size() : 1;
   const bool is_image_out = !cli.output.empty() && is_image_output_ext(cli.output);
+  const bool is_upscaler = pre_target.standalone_upscaler || (pre_probed && pre_probed->spec.is_upscaler);
+  const bool image_only_model = pre_probed && !pre_probed->spec.supports_video;
+  const bool upscaler_image_in = is_upscaler && cli.refs.guides.empty() && !is_batch && !cli.refs.sheets.empty();
   if (is_image_out && (!cli.refs.guides.empty() || is_batch))
     throw std::runtime_error("video --ref/--guide requires --frames >= 5 (image output " + cli.output.string() +
                              " is not allowed; use an .mp4 output)");
-  const int est_frames =
-      (cli.spec.frames == 0 && !cli.spec.seconds && is_image_out) ? 1 : resolve_frames_for_fps(cli.spec, 24.0);
+  const int est_frames = (cli.spec.frames == 0 && !cli.spec.seconds &&
+                          (is_image_out || image_only_model || upscaler_image_in))
+                             ? 1
+                             : resolve_frames_for_fps(cli.spec, 24.0);
   if (is_image_out && est_frames > 1)
     throw std::runtime_error("image output " + cli.output.string() + " requires --frames 1");
   const int max_clip_frames = cli.spec.frames > 0 ? cli.spec.frames + 32 : 0;
+  const double clip_target_fps = is_upscaler ? 0.0 : 24.0;
 
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
   const output_name::Spec out_spec{cli.output, eff_name, {}, is_batch, output_name::overwrite_enabled()};
@@ -503,8 +558,8 @@ void run_clips(const RenderCli& cli) {
 
   RefBundle init_refs = cli.refs;
   if (is_batch) init_refs.guides = {{cli.batch_guides[0], 0.0, 0}};
-  std::future<LoadedRefs> init_fut = std::async(std::launch::async, [init_refs, max_clip_frames] {
-    return load_refs(init_refs, max_clip_frames);
+  std::future<LoadedRefs> init_fut = std::async(std::launch::async, [init_refs, max_clip_frames, clip_target_fps] {
+    return load_refs(init_refs, max_clip_frames, clip_target_fps);
   });
 
   std::vector<std::string> engine_options = cli.spec.options;
@@ -521,8 +576,10 @@ void run_clips(const RenderCli& cli) {
   h3_output_spec init_spec{};
   h3_get_output_spec(engine.handle, &init_spec);
   const double model_fps = init_spec.fps > 0.f ? double(init_spec.fps) : 24.0;
-  const int eff_frames =
-      (cli.spec.frames == 0 && !cli.spec.seconds && is_image_out) ? 1 : resolve_frames_for_fps(cli.spec, model_fps);
+  const int eff_frames = (cli.spec.frames == 0 && !cli.spec.seconds &&
+                          (is_image_out || image_only_model || upscaler_image_in))
+                             ? 1
+                             : resolve_frames_for_fps(cli.spec, model_fps);
   if (is_image_out && eff_frames > 1)
     throw std::runtime_error("image output " + cli.output.string() + " requires --frames 1");
 
@@ -538,8 +595,8 @@ void run_clips(const RenderCli& cli) {
       else run_clips_vec.push_back(next_clip_fut.get());
       if (is_batch && i + 1 < cli.batch_guides.size()) {
         const fs::path next_guide = cli.batch_guides[i + 1];
-        next_clip_fut = std::async(std::launch::async, [next_guide, max_clip_frames] {
-          return engine::read_clip(next_guide, max_clip_frames);
+        next_clip_fut = std::async(std::launch::async, [next_guide, max_clip_frames, clip_target_fps] {
+          return engine::read_clip(next_guide, max_clip_frames, clip_target_fps);
         });
       }
       const std::vector<h3_video> guide_views =
@@ -715,6 +772,10 @@ void run_shots(const RenderCli& cli) {
 namespace render {
 
 int run(const std::vector<std::string>& args) {
+  if (!args.empty() && (args[0] == "--help" || args[0] == "-h")) {
+    std::printf("sfumato tela %s (abi v%u)\n%s\n", H3_VERSION, h3_abi_version(), usage_text().c_str());
+    return 0;
+  }
   const RenderCli cli = parse_args(args);
   if (cli.dry_run) {
     run_dry_run(cli);
