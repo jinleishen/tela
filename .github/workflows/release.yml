@@ -1,4 +1,4 @@
-name: Release (Linux + Windows)
+name: Package builds (Linux + Windows)
 
 on:
   push:
